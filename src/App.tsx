@@ -1,13 +1,13 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { db } from './db';
-import { fetchModels as fetchModelsApi, sendChatCompletion } from './api';
+import { fetchModels as fetchModelsApi, streamChatCompletion } from './api';
 import { generateUUID } from './utils';
 import { usePWAInstall } from './pwa';
 import type { Message, OpenRouterModel, SettingRecord, Thread } from './types';
 import { Sidebar, type ModelsStatus } from './components/Sidebar';
 import { MessageList } from './components/MessageList';
 import { SettingsModal } from './components/SettingsModal';
-import { IconMenu, IconSend } from './components/icons';
+import { IconMenu, IconSend, IconStop } from './components/icons';
 
 interface AppState {
   apiKey: string;
@@ -39,6 +39,8 @@ export function App() {
   const [apiKeyDraft, setApiKeyDraft] = useState('');
   const [saveStatus, setSaveStatus] = useState('');
   const userInputRef = useRef<HTMLTextAreaElement>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const [streamingStarted, setStreamingStarted] = useState(false);
   const { canInstall, install } = usePWAInstall();
 
   // Synchronous mirror of state so async handlers always read/write the
@@ -59,16 +61,24 @@ export function App() {
     }
   }
 
-  function scrollToBottom() {
-    setTimeout(() => {
+  function scrollToBottom(): ReturnType<typeof setTimeout> {
+    return setTimeout(() => {
       const el = document.getElementById('messageHistory');
       if (el) el.scrollTop = el.scrollHeight;
     }, 50);
   }
 
   useEffect(() => {
-    scrollToBottom();
+    const timer = scrollToBottom();
+    return () => clearTimeout(timer);
   }, [state.messages, state.isLoading]);
+
+  // Typing indicator only until the first streamed token arrives
+  const showTypingIndicator = state.isLoading && !streamingStarted;
+
+  function stopStreaming() {
+    abortControllerRef.current?.abort();
+  }
 
   // --- MODELS LOGIC ---
   async function fetchModels(forceRefresh = false) {
@@ -122,6 +132,7 @@ export function App() {
 
   // --- THREADS ---
   async function createNewThread() {
+    if (stateRef.current.isLoading) return;
     const newThread: Thread = {
       id: generateUUID(),
       title: 'New Chat',
@@ -136,6 +147,7 @@ export function App() {
   }
 
   async function selectThread(threadId: string) {
+    if (stateRef.current.isLoading) return;
     const thread = stateRef.current.threads.find((t) => t.id === threadId);
 
     updateState({
@@ -151,6 +163,7 @@ export function App() {
 
   async function deleteThread(threadId: string, event: MouseEvent) {
     event.stopPropagation();
+    if (stateRef.current.isLoading) return;
     if (!confirm('Delete this thread and all its messages?')) return;
 
     await db.delete('threads', threadId);
@@ -239,36 +252,117 @@ export function App() {
       content: m.content,
     }));
 
-    try {
-      const { content: assistantContent, model: responseModelId } = await sendChatCompletion({
-        apiKey: stateRef.current.apiKey,
-        model,
-        messages: apiMessages,
+    // Stream the response into a placeholder bubble, token by token.
+    // The placeholder is persisted to IndexedDB only once, when the
+    // stream completes, is stopped, or errors (with any partial text).
+    const threadId = stateRef.current.currentThreadId!;
+    const assistantPlaceholder: Message = {
+      id: generateUUID(),
+      threadId,
+      role: 'assistant',
+      content: '',
+      createdAt: Date.now(),
+    };
+    updateState({ messages: [...stateRef.current.messages, assistantPlaceholder] });
+
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    setStreamingStarted(false);
+
+    let assistantContent = '';
+    let responseModelId = model;
+    let receivedDelta = false;
+    let lastFlush = 0;
+    let flushTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const flushToState = () => {
+      lastFlush = Date.now();
+      updateState({
+        messages: stateRef.current.messages.map((m) =>
+          m.id === assistantPlaceholder.id ? { ...m, content: assistantContent } : m,
+        ),
       });
+    };
 
-      const aiMsg: Message = {
-        id: generateUUID(),
-        threadId: stateRef.current.currentThreadId!,
-        role: 'assistant',
-        content: assistantContent,
+    try {
+      for await (const chunk of streamChatCompletion(
+        {
+          apiKey: stateRef.current.apiKey,
+          model,
+          messages: apiMessages,
+        },
+        controller.signal,
+      )) {
+        assistantContent += chunk.delta;
+        responseModelId = chunk.model;
+        if (!receivedDelta) {
+          receivedDelta = true;
+          setStreamingStarted(true);
+        }
+        // Coalesce rapid token deltas into at most ~20 state updates/sec
+        if (Date.now() - lastFlush >= 50) {
+          flushToState();
+        } else if (!flushTimer) {
+          flushTimer = setTimeout(() => {
+            flushTimer = undefined;
+            flushToState();
+          }, 50);
+        }
+      }
+
+      const finalMsg: Message = {
+        ...assistantPlaceholder,
+        content: assistantContent || 'No response',
         model: responseModelId,
-        createdAt: Date.now(),
       };
-
-      await db.put('messages', aiMsg);
-      updateState({ messages: [...stateRef.current.messages, aiMsg] });
+      await db.put('messages', finalMsg);
+      updateState({
+        messages: stateRef.current.messages.map((m) =>
+          m.id === assistantPlaceholder.id ? finalMsg : m,
+        ),
+      });
     } catch (error) {
-      console.error('Chat API Error:', error);
-      const sysMsg: Message = {
-        id: generateUUID(),
-        threadId: stateRef.current.currentThreadId!,
-        role: 'system',
-        content: `Error: ${(error as Error).message}`,
-        createdAt: Date.now(),
-      };
-      await db.put('messages', sysMsg);
-      updateState({ messages: [...stateRef.current.messages, sysMsg] });
+      const isAbort =
+        controller.signal.aborted || (error as Error)?.name === 'AbortError';
+
+      if (assistantContent) {
+        // Keep whatever was generated before the stop/error
+        const partialMsg: Message = {
+          ...assistantPlaceholder,
+          content: assistantContent,
+          model: responseModelId,
+        };
+        await db.put('messages', partialMsg);
+        updateState({
+          messages: stateRef.current.messages.map((m) =>
+            m.id === assistantPlaceholder.id ? partialMsg : m,
+          ),
+        });
+      } else {
+        // Nothing arrived — remove the empty placeholder bubble
+        updateState({
+          messages: stateRef.current.messages.filter((m) => m.id !== assistantPlaceholder.id),
+        });
+      }
+
+      if (!isAbort) {
+        console.error('Chat API Error:', error);
+        const sysMsg: Message = {
+          id: generateUUID(),
+          threadId,
+          role: 'system',
+          content: `Error: ${(error as Error).message}`,
+          createdAt: Date.now(),
+        };
+        await db.put('messages', sysMsg);
+        updateState({ messages: [...stateRef.current.messages, sysMsg] });
+      }
     } finally {
+      if (flushTimer) clearTimeout(flushTimer);
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
+      setStreamingStarted(false);
       updateState({ isLoading: false });
       userInputRef.current?.focus();
     }
@@ -356,7 +450,8 @@ export function App() {
     : state.currentThreadId
       ? 'Chat'
       : 'New Chat';
-  const sendDisabled = state.isLoading || draftInput.trim() === '';
+  // While streaming the button becomes Stop, so it stays enabled
+  const sendDisabled = !state.isLoading && draftInput.trim() === '';
 
   return (
     <>
@@ -405,7 +500,7 @@ export function App() {
 
         <MessageList
           messages={state.messages}
-          isLoading={state.isLoading}
+          isLoading={showTypingIndicator}
           onDeleteMessage={(msgId) => void deleteMessage(msgId)}
         />
 
@@ -432,8 +527,13 @@ export function App() {
                 }
               }}
             ></textarea>
-            <button id="sendBtn" onClick={() => void sendMessage()} disabled={sendDisabled}>
-              <IconSend size={18} />
+            <button
+              id="sendBtn"
+              onClick={() => (state.isLoading ? stopStreaming() : void sendMessage())}
+              disabled={sendDisabled}
+              title={state.isLoading ? 'Stop generating' : undefined}
+            >
+              {state.isLoading ? <IconStop size={18} /> : <IconSend size={18} />}
             </button>
           </div>
           <div className="input-hint">Press Enter to send, Shift+Enter for new line</div>

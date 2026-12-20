@@ -123,6 +123,14 @@ export function IconBot({ size = 12 }: IconProps) {
   );
 }
 
+export function IconStop({ size = 18 }: IconProps) {
+  return (
+    <svg {...base(size)} fill="currentColor" stroke="none">
+      <rect x="6" y="6" width="12" height="12" rx="2"></rect>
+    </svg>
+  );
+}
+
 export function IconSpinner({ size = 16 }: IconProps) {
   return (
     <svg {...base(size)}>
